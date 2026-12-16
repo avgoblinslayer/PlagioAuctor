@@ -1,11 +1,12 @@
 import io, re, hashlib, zipfile, time, base64, os
 import xml.etree.ElementTree as ET
+from urllib.parse import urlparse
 import streamlit as st
 import pandas as pd
 import numpy as np
 import requests
+import pa_engine as pae
 from bs4 import BeautifulSoup
-# from light_embed import TextEmbedding
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 LOGO_PATH = os.path.join(BASE_DIR, "assets", "logo.png")
@@ -122,7 +123,7 @@ if _LOGO_URI:
         <div>
             <div class="pa-title">PLAGIO AUCTOR</div>
             <div class="pa-sub">Controllo Plagio Tesi · Student Plagiarism Checker</div>
-            <div class="pa-tag">Analisi strutturale, semantica e ricerca fonti web in locale</div>
+            <div class="pa-tag">Analisi strutturale, accademica, euristica IA e ricerca web</div>
         </div>
     </div>
     """, unsafe_allow_html=True)
@@ -139,7 +140,6 @@ except Exception:
         HAS_DDGS = True
     except Exception:
         HAS_DDGS = False
-
 
 MODEL_EN = "sentence-transformers/all-MiniLM-L6-v2"
 MODEL_ML = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
@@ -300,6 +300,17 @@ def select_queries(chunks, target_n, dedup=True):
         selected.append(c); sel_sets.append(toks)
     return selected
 
+def get_domain(url):
+    try:
+        net = urlparse(url).netloc.lower()
+        if net:
+            return re.sub(r"^www\.", "", net)
+        if "doi.org" in (url or "").lower():
+            return "doi.org"
+        return (url or "")[:30]
+    except Exception:
+        return ""
+
 UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"}
 
 def bing_html(query, max_results=5):
@@ -311,7 +322,7 @@ def bing_html(query, max_results=5):
             a = li.select_one("h2 a")
             sn = li.select_one(".b_caption p") or li.select_one("p")
             if a and a.get("href"):
-                out.append({"title": a.get_text(" ", strip=True), "link": a["href"], "snippet": sn.get_text(" ", strip=True) if sn else ""})
+                out.append({"title": a.get_text(" ", strip=True), "link": a["href"], "snippet": sn.get_text(" ", strip=True) if sn else "", "fonte": "web"})
             if len(out) >= max_results: break
     except Exception:
         pass
@@ -332,7 +343,7 @@ def ddg_lite(query, max_results=5):
                     sn_td = nxt.select_one("td.result-snippet")
                     sn = sn_td.get_text(" ", strip=True) if sn_td else nxt.get_text(" ", strip=True)
             if href:
-                out.append({"title": a.get_text(" ", strip=True), "link": href, "snippet": sn})
+                out.append({"title": a.get_text(" ", strip=True), "link": href, "snippet": sn, "fonte": "web"})
             if len(out) >= max_results: break
     except Exception:
         pass
@@ -347,7 +358,7 @@ def ddg_html(query, max_results=5):
             a = div.select_one(".result__a")
             sn = div.select_one(".result__snippet")
             if a and a.get("href"):
-                out.append({"title": a.get_text(" ", strip=True), "link": a["href"], "snippet": sn.get_text(" ", strip=True) if sn else ""})
+                out.append({"title": a.get_text(" ", strip=True), "link": a["href"], "snippet": sn.get_text(" ", strip=True) if sn else "", "fonte": "web"})
             if len(out) >= max_results: break
     except Exception:
         pass
@@ -363,12 +374,12 @@ def web_search(query, max_results=5, apply_filters=True):
             with DDGS() as ddgs:
                 res = list(ddgs.text(q, max_results=max_results * 2 if apply_filters else max_results))
                 if res:
-                    raw = [{"title": r.get("title",""), "link": r.get("href") or r.get("url",""), "snippet": r.get("body") or r.get("snippet","")} for r in res]
+                    raw = [{"title": r.get("title",""), "link": r.get("href") or r.get("url",""), "snippet": r.get("body") or r.get("snippet",""), "fonte": "web"} for r in res]
                     engine = "ddgs"
         except Exception as e:
             errs.append(f"ddgs:{e}")
     if not raw:
-        for fn, name in [(bing_html,"bing"), (ddg_lite,"ddg_lite"), (ddg_html,"ddg_html")]:
+        for fn, name in [(ddg_html,"ddg_html"), (bing_html,"bing"), (ddg_lite,"ddg_lite")]:
             res = fn(q, max_results * 2 if apply_filters else max_results)
             if res:
                 raw, engine = res, name
@@ -385,7 +396,10 @@ def web_search(query, max_results=5, apply_filters=True):
     return raw[:max_results], (engine or "; ".join(errs)), blocked
 
 def fetch_page_text(url, limit=6000, apply_filters=True):
-    if apply_filters and is_blocked_domain(url):
+    u = (url or "").lower()
+    if apply_filters and is_blocked_domain(u):
+        return ""
+    if any(x in u for x in ["doi.org", "openalex.org", "crossref.org", "semanticscholar.org"]):
         return ""
     try:
         r = requests.get(url, headers=UA, timeout=7)
@@ -405,13 +419,29 @@ def cached_web_search(query, max_results, apply_filters):
 def cached_fetch(url, apply_filters):
     return fetch_page_text(url, apply_filters=apply_filters)
 
-def embed_norm(model, texts):
-    if not texts: return np.zeros((0, 384))
-    e = np.asarray(model.encode(texts))
-    return e / (np.linalg.norm(e, axis=1, keepdims=True) + 1e-9)
+def _bow_vec(text, dim=512):
+    toks = [w for w in tokenize(text) if len(w) > 2 and w not in STOP]
+    v = np.zeros(dim, dtype=float)
+    for t in toks:
+        h = int(hashlib.md5(t.encode()).hexdigest()[:8], 16) % dim
+        v[h] += 1.0
+    n = np.linalg.norm(v)
+    return v / n if n else v
 
 def sem_scores(models, chunk, candidates):
-    return {"en": (0.0, ""), "ml": (0.0, "")}
+    cands = [c for c in candidates if c and len(c) > 20]
+    out = {"en": (0.0, ""), "ml": (0.0, "")}
+    if not cands:
+        return out
+    vc = _bow_vec(chunk)
+    best_s, best_c = 0.0, ""
+    for c in cands:
+        s = float(np.dot(vc, _bow_vec(c)))
+        if s > best_s:
+            best_s, best_c = s, c
+    out["en"] = (best_s, best_c)
+    out["ml"] = (best_s, best_c)
+    return out
 
 st.sidebar.header("Impostazioni")
 use_filters = st.sidebar.checkbox("Filtri anti-falso-positivo", value=True)
@@ -420,10 +450,14 @@ primary_key = "ml" if primary.startswith("Multilingue") else "en"
 soglia_sem = st.sidebar.slider("Soglia affinità concettuale", 0.25, 0.85, 0.50, 0.01)
 soglia_paraf = st.sidebar.slider("Soglia parafrasi stretta", 0.60, 0.95, 0.75, 0.01)
 soglia_str = st.sidebar.slider("Soglia copia strutturale (%)", 5, 50, 15)
-max_queries = st.sidebar.slider("Frasi da cercare sul web", 10, 300, 50, 10)
 tutte = st.sidebar.checkbox("Cerca tutte le frasi idonee (può richiedere tempo)", value=False)
+max_queries = st.sidebar.slider("Frasi da cercare sul web (se non tutte)", 10, 300, 50, 10)
 max_sources = st.sidebar.slider("Risultati web per frase", 2, 5, 3)
 dedup = st.sidebar.checkbox("Deduplica frasi molto simili prima della ricerca", value=True)
+usa_accademici = st.sidebar.checkbox("Cerca anche in database accademici (OpenAlex, CrossRef)", value=True)
+usa_s2 = st.sidebar.checkbox("Includi Semantic Scholar (prime 5 frasi)", value=False)
+max_acc = st.sidebar.slider("Max frasi per ricerca accademica", 5, 50, 20, 5)
+email_polite = st.sidebar.text_input("Email polite pool CrossRef/OpenAlex (opzionale)", "")
 st.sidebar.caption(f"Motore web: {'ddgs' if HAS_DDGS else 'fallback Bing/DDG'}")
 
 uploaded = st.file_uploader("Carica il documento (DOCX, PDF, TXT, MD)", type=["docx","pdf","txt","md"])
@@ -448,45 +482,56 @@ if st.button("🚀 Avvia analisi completa", type="primary", disabled=not text.st
     target = len(chunks) if tutte else min(max_queries, len(chunks))
     queries = select_queries(chunks, target, dedup=dedup)
 
+    ai_info = pae.ai_heuristic_score(work_text)
+
     models = {}
     for key, name in [("en", MODEL_EN), ("ml", MODEL_ML)]:
         try:
             models[key] = load_model(name)
         except Exception as e:
             models[key] = None
-            st.warning(f"Modello {name} non caricato: {e}")
 
     records = []
     corpus = {}
     debug = {"chunks": len(chunks), "filtered_chunks": filtered_chunks, "queries": len(queries),
-             "web_res": 0, "blocked_domains": 0, "pages": 0, "engine": "", "biblio_cut": biblio_cut}
+             "web_res": 0, "academic_res": 0, "blocked_domains": 0, "pages": 0, "engine": "", "biblio_cut": biblio_cut}
 
     prog = st.progress(0.0)
     status = st.empty()
     for i, q in enumerate(queries, 1):
-        status.text(f"Ricerca web {i}/{len(queries)}…")
+        status.text(f"Ricerca {i}/{len(queries)}…")
         res, engine, blocked = cached_web_search(q, max_sources, use_filters)
         debug["engine"] = engine
         debug["blocked_domains"] += blocked
         debug["web_res"] += len(res)
+        res = list(res or [])
+
+        if usa_accademici and i <= max_acc:
+            try:
+                acc = pae.academic_search(q, max_results=2, mailto=email_polite, include_s2=(usa_s2 and i <= 5))
+                debug["academic_res"] += len(acc)
+                res.extend(acc)
+            except Exception as e:
+                debug["engine"] = f"{debug['engine']} | acc_err:{e}"
+
         if not res:
             records.append({"chunk": q, "url": "", "title": "", "dominio": "", "snippet": "",
-                            "fonte_en": "", "fonte_ml": "", "sem_en": 0.0, "sem_ml": 0.0, "strutt": 0.0})
-        for r in res[:max_sources]:
-            page = cached_fetch(r["link"], use_filters) if r["link"] else ""
+                            "fonte_en": "", "fonte_ml": "", "sem_en": 0.0, "sem_ml": 0.0, "strutt": 0.0, "fonte": ""})
+        for r in res[:max_sources + 4]:
+            fonte = r.get("fonte", "web")
+            page = cached_fetch(r["link"], use_filters) if (r["link"] and fonte == "web") else ""
             if page: debug["pages"] += 1
             source_text = (r["snippet"] + " " + page).strip()
+            dom = get_domain(r.get("link", ""))
             if r["link"] and r["link"] not in corpus and source_text:
-                corpus[r["link"]] = {"url": r["link"], "title": r["title"], "snippet": r["snippet"],
-                                     "dom": re.sub(r"^www\.", "", (r["link"].split("/")[2] if "//" in r["link"] else r["link"])),
-                                     "text": source_text}
+                corpus[r["link"]] = {"url": r["link"], "title": r.get("title", ""), "snippet": r.get("snippet", ""),
+                                     "dom": dom, "text": source_text, "fonte": fonte}
             s_str = struct_score(q, source_text)
             cands, _ = split_chunks(source_text, min_len=30, max_len=250, apply_filters=False)
-            scores = sem_scores(models, q, [r["snippet"]] + cands[:8])
-            dom = re.sub(r"^www\.", "", (r["link"].split("/")[2] if "//" in r["link"] else r["link"])) if r["link"] else ""
-            records.append({"chunk": q, "url": r["link"], "title": r["title"], "dominio": dom,
-                            "snippet": r["snippet"], "fonte_en": scores["en"][1], "fonte_ml": scores["ml"][1],
-                            "sem_en": scores["en"][0], "sem_ml": scores["ml"][0], "strutt": s_str * 100})
+            scores = sem_scores(models, q, [r.get("snippet", "")] + cands[:8])
+            records.append({"chunk": q, "url": r.get("link", ""), "title": r.get("title", ""), "dominio": dom,
+                            "snippet": r.get("snippet", ""), "fonte_en": scores["en"][1], "fonte_ml": scores["ml"][1],
+                            "sem_en": scores["en"][0], "sem_ml": scores["ml"][0], "strutt": s_str * 100, "fonte": fonte})
         prog.progress(i / max(1, len(queries)))
     status.empty()
 
@@ -509,18 +554,19 @@ if st.button("🚀 Avvia analisi completa", type="primary", disabled=not text.st
         if best_c and best_s * 100 > max([r["strutt"] for r in rs] + [0.0]):
             bp = {"chunk": c, "url": best_c["url"], "title": best_c["title"], "dominio": best_c["dom"],
                   "snippet": best_c["snippet"], "fonte_en": best_c["text"][:300], "fonte_ml": best_c["text"][:300],
-                  "sem_en": max_en, "sem_ml": max_ml, "strutt": best_s * 100}
+                  "sem_en": max_en, "sem_ml": max_ml, "strutt": best_s * 100, "fonte": best_c.get("fonte", "web")}
         elif rs:
             bp = max(rs, key=lambda x: (x["sem_" + primary_key], x["strutt"]))
         else:
             bp = {"chunk": c, "url": "", "title": "", "dominio": "", "snippet": "",
-                  "fonte_en": "", "fonte_ml": "", "sem_en": 0.0, "sem_ml": 0.0, "strutt": 0.0}
+                  "fonte_en": "", "fonte_ml": "", "sem_en": 0.0, "sem_ml": 0.0, "strutt": 0.0, "fonte": ""}
         all_rows.append({"chunk": c, "max_en": max_en, "max_ml": max_ml, "max_str": max_str,
                          "best_p": bp, "best_en": max(rs, key=lambda x: x["sem_en"]) if rs else bp,
                          "best_ml": max(rs, key=lambda x: x["sem_ml"]) if rs else bp,
                          "queried": c in rec_by_chunk})
     st.session_state.update({"rows": all_rows, "quotes": quotes, "doc_name": doc_name,
                              "n_chars": len(work_text), "debug": debug, "n_queries": len(queries),
+                             "ai_info": ai_info,
                              "models_loaded": {k: v is not None for k, v in models.items()}})
 
 if "rows" not in st.session_state:
@@ -531,6 +577,8 @@ all_rows = st.session_state["rows"]
 quotes = st.session_state["quotes"]
 debug = st.session_state.get("debug", {})
 n_queries = st.session_state.get("n_queries", 0)
+ai_info = st.session_state.get("ai_info", {})
+doc_name = st.session_state.get("doc_name", "documento")
 
 urls = sorted({r["best_p"]["url"] for r in all_rows if r["best_p"]["url"]})
 escluse = st.multiselect("Escludi fonti (es. citazioni corrette)", urls, default=[])
@@ -563,21 +611,52 @@ sospetti = [r for r in rows if (r["max_str"] >= soglia_str) or (r["queried"] and
 tab1, tab2, tab3, tab4 = st.tabs(["📊 Sintesi", "⚖️ Confronto modelli", "🔎 Punti di interesse", "🌐 Fonti"])
 
 with tab1:
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Copiatura strutturale (tutto il doc)", f"{pct_str:.1f}%")
-    c2.metric("Parafrasi strette (≥ soglia)", f"{pct_paraf:.1f}%")
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Copiatura strutturale", f"{pct_str:.1f}%")
+    c2.metric("Parafrasi/lessicale", f"{pct_paraf:.1f}%")
     c3.metric("Affinità concettuale", f"{pct_conc:.1f}%")
-    c4.metric("Copertura web", f"{len(queried_rows)}/{len(rows)} ({copertura_web:.1f}%)")
+    c4.metric("Copertura web/acc.", f"{len(queried_rows)}/{len(rows)} ({copertura_web:.1f}%)")
+    c5.metric("Indice IA (euristico)", f"{ai_info.get('score', 0.0):.1f}%")
     colore(livello)
-    st.caption(f"Documento: {st.session_state.get('doc_name','')} · {st.session_state.get('n_chars',0)} caratteri · Filtri: {'attivi' if use_filters else 'off'}")
+    st.caption(f"Indice IA: {ai_info.get('label', '—')} (euristica preliminare, non prova certa) · Documento: {doc_name} · {st.session_state.get('n_chars',0)} caratteri · Filtri: {'attivi' if use_filters else 'off'}")
+
+    with st.expander("🧠 Dettagli indice IA euristico"):
+        st.json(ai_info)
+
+    try:
+        pdf_buf = pae.build_pdf_report(rows, quotes, debug, ai_info, doc_name,
+                                       {"soglia_str": soglia_str, "soglia_paraf": soglia_paraf, "soglia_sem": soglia_sem})
+        pdf_bytes = pdf_buf.getvalue() if hasattr(pdf_buf, "getvalue") else pdf_buf
+        st.download_button("📄 Scarica report PDF completo", data=pdf_bytes,
+                           file_name=f"PlagioAuctor_{re.sub(r'[^a-zA-Z0-9_-]', '_', doc_name)}.pdf",
+                           mime="application/pdf")
+    except Exception as e:
+        st.error(f"Errore generazione PDF: {e}")
+
+    # Export CSV riepilogo
+    csv_rows = []
+    for r in rows:
+        bp = r["best_p"]
+        csv_rows.append({
+            "Passaggio": r["chunk"],
+            "Sem (max)": round(max(r["max_en"], r["max_ml"]), 3),
+            "Strutturale %": round(r["max_str"], 1),
+            "Fonte": bp.get("fonte", "web"),
+            "URL": bp.get("url", ""),
+            "Dominio": bp.get("dominio", ""),
+        })
+    st.download_button("📊 Scarica CSV", data=pd.DataFrame(csv_rows).to_csv(index=False).encode("utf-8"),
+                       file_name="PlagioAuctor_report.csv", mime="text/csv")
+
     with st.expander("🔧 Diagnostica"):
         st.write({
             "Modello verdetto": primary,
             "Frasi/chunk totali": debug.get("chunks"),
             "Frammenti scartati dai filtri": debug.get("filtered_chunks"),
             "Bibliografia tagliata": debug.get("biblio_cut"),
-            "Query web eseguite": n_queries,
-            "Risultati web totali": debug.get("web_res"),
+            "Query eseguite": n_queries,
+            "Risultati web": debug.get("web_res"),
+            "Risultati accademici": debug.get("academic_res"),
             "Pagine scaricate": debug.get("pages"),
             "Domini bloccati": debug.get("blocked_domains"),
             "Motore/errori": debug.get("engine"),
@@ -585,7 +664,7 @@ with tab1:
             "Soglia parafrasi": soglia_paraf,
             "Soglia strutturale %": soglia_str,
             "Copiatura %": round(pct_str, 1),
-            "Parafrasi strette %": round(pct_paraf, 1),
+            "Parafrasi/lessicale %": round(pct_paraf, 1),
             "Affinità concettuale %": round(pct_conc, 1),
         })
 
@@ -594,9 +673,10 @@ with tab2:
     for r in queried_rows:
         comp.append({
             "Passaggio": r["chunk"][:70] + "…",
-            "MiniLM EN": round(r["max_en"], 3),
-            "Multilingue": round(r["max_ml"], 3),
+            "Sem EN": round(r["max_en"], 3),
+            "Sem ML": round(r["max_ml"], 3),
             "Strutturale %": round(r["max_str"], 1),
+            "Fonte": r["best_p"].get("fonte", "web"),
             "Tipo": "copia" if r["max_str"] >= soglia_str else ("parafrasi" if max(r["max_en"], r["max_ml"]) >= soglia_paraf else ("concetto" if max(r["max_en"], r["max_ml"]) >= soglia_sem else "basso")),
         })
     st.dataframe(pd.DataFrame(comp), use_container_width=True)
@@ -607,14 +687,14 @@ with tab3:
     for i, r in enumerate(sorted(sospetti, key=lambda x: -(x["max_str"] + 100*max(x["max_en"], x["max_ml"]))), 1):
         bp = r["best_p"]
         sem = max(r["max_en"], r["max_ml"])
-        with st.expander(f"{i}. Sem {sem:.2f} · Strutt {r['max_str']:.1f}% · {bp['dominio'] or 'nessuna fonte'}"):
+        with st.expander(f"{i}. Sem {sem:.2f} · Strutt {r['max_str']:.1f}% · [{bp.get('fonte','web')}] {bp['dominio'] or 'nessuna fonte'}"):
             col1, col2 = st.columns(2)
             with col1:
                 st.markdown("**Il tuo testo**"); st.write(r["chunk"])
             with col2:
                 st.markdown("**Fonte migliore**"); st.write(bp["fonte_en"] or bp["fonte_ml"] or bp["snippet"] or "—")
                 if bp["url"]: st.markdown(f"[{bp['title'] or bp['url']}]({bp['url']})")
-            st.caption(f"Queried: {r['queried']} · Sem EN {r['max_en']:.3f} · Sem ML {r['max_ml']:.3f} · Strutt {r['max_str']:.1f}%")
+            st.caption(f"Queried: {r['queried']} · Sem EN {r['max_en']:.3f} · Sem ML {r['max_ml']:.3f} · Strutt {r['max_str']:.1f}% · Fonte: {bp.get('fonte','web')}")
 
 with tab4:
     fonti = {}
@@ -622,13 +702,13 @@ with tab4:
         u = r["best_p"]["url"]
         if not u: continue
         if u not in fonti:
-            fonti[u] = {"URL": u, "Dominio": r["best_p"]["dominio"], "Titolo": r["best_p"]["title"],
-                        "Max sem EN": r["max_en"], "Max sem ML": r["max_ml"], "Max strutt %": r["max_str"], "Passaggi": 0}
+            fonti[u] = {"URL": u, "Fonte": r["best_p"].get("fonte", "web"), "Dominio": r["best_p"]["dominio"],
+                        "Titolo": r["best_p"]["title"], "Max sem": max(r["max_en"], r["max_ml"]),
+                        "Max strutt %": r["max_str"], "Passaggi": 0}
         fonti[u]["Passaggi"] += 1
-        fonti[u]["Max sem EN"] = max(fonti[u]["Max sem EN"], r["max_en"])
-        fonti[u]["Max sem ML"] = max(fonti[u]["Max sem ML"], r["max_ml"])
+        fonti[u]["Max sem"] = max(fonti[u]["Max sem"], max(r["max_en"], r["max_ml"]))
         fonti[u]["Max strutt %"] = max(fonti[u]["Max strutt %"], r["max_str"])
     if fonti:
         st.dataframe(pd.DataFrame(list(fonti.values())).sort_values("Max strutt %", ascending=False), use_container_width=True)
     else:
-        st.warning("Nessuna fonte web.")
+        st.warning("Nessuna fonte web o accademica.")
