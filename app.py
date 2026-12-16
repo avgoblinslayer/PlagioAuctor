@@ -146,7 +146,7 @@ MODEL_ML = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 
 @st.cache_resource
 def load_model(name):
-    return none
+    return None
 
 def extract_text(name, data):
     ext = name.lower().rsplit(".", 1)[-1]
