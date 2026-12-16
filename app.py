@@ -146,7 +146,7 @@ MODEL_ML = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 
 @st.cache_resource
 def load_model(name):
-    return TextEmbedding(model_name_or_path=name)
+    return none
 
 def extract_text(name, data):
     ext = name.lower().rsplit(".", 1)[-1]
@@ -411,17 +411,7 @@ def embed_norm(model, texts):
     return e / (np.linalg.norm(e, axis=1, keepdims=True) + 1e-9)
 
 def sem_scores(models, chunk, candidates):
-    cands = [c for c in candidates if c and len(c) > 20]
-    out = {"en": (0.0, ""), "ml": (0.0, "")}
-    if not cands: return out
-    for key, model in models.items():
-        if model is None: continue
-        ec = embed_norm(model, [chunk])[0]
-        es = embed_norm(model, cands)
-        sims = es @ ec
-        idx = int(sims.argmax())
-        out[key] = (float(sims[idx]), cands[idx])
-    return out
+    return {"en": (0.0, ""), "ml": (0.0, "")}
 
 st.sidebar.header("Impostazioni")
 use_filters = st.sidebar.checkbox("Filtri anti-falso-positivo", value=True)
