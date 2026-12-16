@@ -6,7 +6,4 @@ requests
 numpy
 pandas
 pillow
-light-embed
-onnxruntime==1.23.2
-tokenizers==0.23.3
 ddgs
